@@ -17,7 +17,7 @@ plugins {
 val nativeVersion = "1.13.0-alpha09"
 val libraryVersion =
     providers.gradleProperty("VERSION_NAME")
-        .orElse("0.1.2-SNAPSHOT")
+        .orElse("0.1.3-SNAPSHOT")
         .get()
 
 group = providers.gradleProperty("GROUP").orElse("dev.brahmkshatriya.wayland").get()
@@ -187,8 +187,17 @@ val generateTextInputCode = protocolTask(
     "text-input-unstable-v3-protocol.c",
 )
 
+val appViewSourceDir = nativeSourceDir.dir("appview")
+val appViewSourceNames = listOf(
+    "appview_cursor",
+    "appview_renderer",
+    "appview_surfaces",
+    "appview_xdg_shell",
+    "appview_input",
+    "appview_c_api",
+)
 val nativeHeaders = files(
-    nativeSourceDir.file("appview.cpp"),
+    appViewSourceDir.file("appview_internal.h"),
     nativeIncludeDir.file("appview.h"),
 )
 
@@ -197,7 +206,9 @@ fun KotlinNativeTarget.configureAppViewInterop() {
     val suffix = targetName.replaceFirstChar(Char::uppercaseChar)
     val stem = targetName.environmentStem()
     val targetDir = layout.buildDirectory.dir("native-bridge/$targetName")
-    val appViewObject = targetDir.map { it.file("appview.o") }
+    val appViewObjects = appViewSourceNames.map { sourceName ->
+        sourceName to targetDir.map { it.file("$sourceName.o") }
+    }
     val xdgObject = targetDir.map { it.file("xdg-shell-protocol.o") }
     val dmabufObject = targetDir.map { it.file("linux-dmabuf-protocol.o") }
     val viewporterObject = targetDir.map { it.file("viewporter-protocol.o") }
@@ -231,31 +242,43 @@ fun KotlinNativeTarget.configureAppViewInterop() {
         "-fPIC",
         "-I${generatedProtocols.get().asFile.absolutePath}",
         "-I${nativeIncludeDir.asFile.absolutePath}",
+        "-I${appViewSourceDir.asFile.absolutePath}",
         // Cross compilers should prefer their sysroot's libc headers, while still being able to
         // consume architecture-neutral Wayland/SDL/EGL development headers from the host.
         "-idirafter",
         "/usr/include",
     )
 
-    val compileAppView = tasks.register<Exec>("compileAppView$suffix") {
-        dependsOn(generateXdgHeader, generateDmabufHeader, generateViewporterHeader, generateFractionalScaleHeader, generateXdgDecorationHeader, generateTextInputHeader)
-        inputs.files(nativeHeaders)
-        outputs.file(appViewObject)
-        doFirst {
-            targetDir.get().asFile.mkdirs()
-            val toolchain = resolveToolchain()
-            commandLine(
-                toolchain.cxx +
-                    listOf("-std=gnu++2a", "-DGL_GLEXT_PROTOTYPES", "-D_GLIBCXX_USE_CXX11_ABI=0") +
-                    commonNativeFlags +
-                    configuredFlags.orNull?.commandParts().orEmpty() +
-                    listOf(
-                        "-c",
-                        nativeSourceDir.file("appview.cpp").asFile.absolutePath,
-                        "-o",
-                        appViewObject.get().asFile.absolutePath,
-                    ),
+    val compileAppViewTasks = appViewObjects.map { (sourceName, objectFile) ->
+        val taskSuffix = sourceName.split("_").joinToString("") { it.replaceFirstChar(Char::uppercaseChar) }
+        tasks.register<Exec>("compile${taskSuffix}$suffix") {
+            dependsOn(
+                generateXdgHeader,
+                generateDmabufHeader,
+                generateViewporterHeader,
+                generateFractionalScaleHeader,
+                generateXdgDecorationHeader,
+                generateTextInputHeader,
             )
+            val sourceFile = appViewSourceDir.file("$sourceName.cpp")
+            inputs.files(nativeHeaders, sourceFile)
+            outputs.file(objectFile)
+            doFirst {
+                targetDir.get().asFile.mkdirs()
+                val toolchain = resolveToolchain()
+                commandLine(
+                    toolchain.cxx +
+                        listOf("-std=gnu++2a", "-DGL_GLEXT_PROTOTYPES", "-D_GLIBCXX_USE_CXX11_ABI=0") +
+                        commonNativeFlags +
+                        configuredFlags.orNull?.commandParts().orEmpty() +
+                        listOf(
+                            "-c",
+                            sourceFile.asFile.absolutePath,
+                            "-o",
+                            objectFile.get().asFile.absolutePath,
+                        ),
+                )
+            }
         }
     }
 
@@ -305,17 +328,16 @@ fun KotlinNativeTarget.configureAppViewInterop() {
     )
 
     val archiveBridge = tasks.register<Exec>("archiveAppViewBridge$suffix") {
-        dependsOn(compileAppView, compileXdg, compileDmabuf, compileViewporter, compileFractional, compileDecoration, compileTextInput)
-        inputs.files(appViewObject, xdgObject, dmabufObject, viewporterObject, fractionalObject, decorationObject, textInputObject)
+        dependsOn(compileAppViewTasks, compileXdg, compileDmabuf, compileViewporter, compileFractional, compileDecoration, compileTextInput)
+        inputs.files(appViewObjects.map { it.second }, xdgObject, dmabufObject, viewporterObject, fractionalObject, decorationObject, textInputObject)
         outputs.file(archive)
         doFirst {
             val toolchain = resolveToolchain()
             commandLine(
                 toolchain.ar +
+                    listOf("rcs", archive.get().asFile.absolutePath) +
+                    appViewObjects.map { it.second.get().asFile.absolutePath } +
                     listOf(
-                        "rcs",
-                        archive.get().asFile.absolutePath,
-                        appViewObject.get().asFile.absolutePath,
                         xdgObject.get().asFile.absolutePath,
                         dmabufObject.get().asFile.absolutePath,
                         viewporterObject.get().asFile.absolutePath,
