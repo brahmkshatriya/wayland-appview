@@ -305,6 +305,7 @@ struct AppView {
     std::atomic<SDL_WindowID> textInputWindowId{0};
     std::mutex textEventMutex;
     std::vector<PendingTextEvent> pendingTextEvents;
+    std::vector<unsigned int> suppressedTextKeys;
     bool eventWatchInstalled = false;
 
     Surface* pointerFocus = nullptr;
@@ -802,100 +803,178 @@ static void sendToplevelConfigure(Surface* surface) {
     xdg_surface_send_configure(surface->xdgSurface, nextSerial(view));
 }
 
-static void sendPopupConfigure(Surface* surface, Positioner* positioner) {
-    if (!surface || !surface->xdgSurface || !surface->xdgPopup) return;
-    const Positioner fallback{};
-    const Positioner* p = positioner ? positioner : &fallback;
-    const int width = std::max(1, p->width);
-    const int height = std::max(1, p->height);
-
-    int anchorX = p->anchorX;
-    int anchorY = p->anchorY;
-    switch (p->anchor) {
-        case XDG_POSITIONER_ANCHOR_TOP: anchorX += p->anchorWidth / 2; break;
-        case XDG_POSITIONER_ANCHOR_TOP_RIGHT: anchorX += p->anchorWidth; break;
-        case XDG_POSITIONER_ANCHOR_LEFT: anchorY += p->anchorHeight / 2; break;
-        case XDG_POSITIONER_ANCHOR_RIGHT:
-            anchorX += p->anchorWidth;
-            anchorY += p->anchorHeight / 2;
-            break;
-        case XDG_POSITIONER_ANCHOR_BOTTOM_LEFT: anchorY += p->anchorHeight; break;
-        case XDG_POSITIONER_ANCHOR_BOTTOM:
-            anchorX += p->anchorWidth / 2;
-            anchorY += p->anchorHeight;
-            break;
-        case XDG_POSITIONER_ANCHOR_BOTTOM_RIGHT:
-            anchorX += p->anchorWidth;
-            anchorY += p->anchorHeight;
-            break;
-        case XDG_POSITIONER_ANCHOR_NONE:
-            anchorX += p->anchorWidth / 2;
-            anchorY += p->anchorHeight / 2;
-            break;
+static int anchorXEdge(uint32_t anchor) {
+    switch (anchor) {
+        case XDG_POSITIONER_ANCHOR_LEFT:
         case XDG_POSITIONER_ANCHOR_TOP_LEFT:
+        case XDG_POSITIONER_ANCHOR_BOTTOM_LEFT:
+            return -1;
+        case XDG_POSITIONER_ANCHOR_RIGHT:
+        case XDG_POSITIONER_ANCHOR_TOP_RIGHT:
+        case XDG_POSITIONER_ANCHOR_BOTTOM_RIGHT:
+            return 1;
         default:
-            break;
+            return 0;
     }
+}
 
-    int x = anchorX + p->offsetX;
-    int y = anchorY + p->offsetY;
-    switch (p->gravity) {
-        case XDG_POSITIONER_GRAVITY_TOP_LEFT:
-            x -= width; y -= height; break;
-        case XDG_POSITIONER_GRAVITY_TOP:
-            x -= width / 2; y -= height; break;
-        case XDG_POSITIONER_GRAVITY_TOP_RIGHT:
-            y -= height; break;
+static int anchorYEdge(uint32_t anchor) {
+    switch (anchor) {
+        case XDG_POSITIONER_ANCHOR_TOP:
+        case XDG_POSITIONER_ANCHOR_TOP_LEFT:
+        case XDG_POSITIONER_ANCHOR_TOP_RIGHT:
+            return -1;
+        case XDG_POSITIONER_ANCHOR_BOTTOM:
+        case XDG_POSITIONER_ANCHOR_BOTTOM_LEFT:
+        case XDG_POSITIONER_ANCHOR_BOTTOM_RIGHT:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+static int gravityXEdge(uint32_t gravity) {
+    switch (gravity) {
         case XDG_POSITIONER_GRAVITY_LEFT:
-            x -= width; y -= height / 2; break;
-        case XDG_POSITIONER_GRAVITY_RIGHT:
-            y -= height / 2; break;
+        case XDG_POSITIONER_GRAVITY_TOP_LEFT:
         case XDG_POSITIONER_GRAVITY_BOTTOM_LEFT:
-            x -= width; break;
-        case XDG_POSITIONER_GRAVITY_BOTTOM:
-            x -= width / 2; break;
-        case XDG_POSITIONER_GRAVITY_NONE:
-            x -= width / 2; y -= height / 2; break;
+            return -1;
+        case XDG_POSITIONER_GRAVITY_RIGHT:
+        case XDG_POSITIONER_GRAVITY_TOP_RIGHT:
         case XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT:
+            return 1;
         default:
-            break;
+            return 0;
     }
+}
 
-    int parentWidth = 0;
-    int parentHeight = 0;
-    if (surface->parent) {
-        if (surface->parent->windowGeometry.set) {
-            parentWidth = surface->parent->windowGeometry.width;
-            parentHeight = surface->parent->windowGeometry.height;
-        } else {
-            auto [pbw, pbh] = bufferSize(surface->parent->currentBuffer);
-            if ((pbw <= 0 || pbh <= 0) && surface->parent->cachedShmTexture != 0) {
-                pbw = surface->parent->cachedShmWidth;
-                pbh = surface->parent->cachedShmHeight;
-            }
-            auto [pw, ph] = surfaceLogicalSize(surface->parent, pbw, pbh);
-            parentWidth = static_cast<int>(std::lround(pw));
-            parentHeight = static_cast<int>(std::lround(ph));
+static int gravityYEdge(uint32_t gravity) {
+    switch (gravity) {
+        case XDG_POSITIONER_GRAVITY_TOP:
+        case XDG_POSITIONER_GRAVITY_TOP_LEFT:
+        case XDG_POSITIONER_GRAVITY_TOP_RIGHT:
+            return -1;
+        case XDG_POSITIONER_GRAVITY_BOTTOM:
+        case XDG_POSITIONER_GRAVITY_BOTTOM_LEFT:
+        case XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+static int popupAxisPosition(int anchorStart, int anchorSpan, int offset, int size,
+                             int anchorEdge, int gravityEdge) {
+    int pos = anchorStart;
+    if (anchorEdge == 0) pos += anchorSpan / 2;
+    else if (anchorEdge > 0) pos += anchorSpan;
+    pos += offset;
+    if (gravityEdge < 0) pos -= size;
+    else if (gravityEdge == 0) pos -= size / 2;
+    return pos;
+}
+
+static int axisOverflow(int pos, int size, int minBound, int maxBound) {
+    const int under = std::max(0, minBound - pos);
+    const int over = std::max(0, (pos + size) - maxBound);
+    return under + over;
+}
+
+static void constrainPopupAxis(int anchorStart, int anchorSpan, int offset,
+                               int anchorEdge, int gravityEdge,
+                               int minBound, int maxBound,
+                               bool allowFlip, bool allowSlide, bool allowResize,
+                               int* outPos, int* outSize) {
+    int size = std::max(1, *outSize);
+    const int available = std::max(1, maxBound - minBound);
+    int pos = popupAxisPosition(anchorStart, anchorSpan, offset, size, anchorEdge, gravityEdge);
+    int overflow = axisOverflow(pos, size, minBound, maxBound);
+    if (overflow > 0 && allowFlip) {
+        const int flipped = popupAxisPosition(
+            anchorStart, anchorSpan, -offset, size, -anchorEdge, -gravityEdge);
+        const int flippedOverflow = axisOverflow(flipped, size, minBound, maxBound);
+        if (flippedOverflow == 0 || (!allowSlide && flippedOverflow < overflow)) {
+            pos = flipped;
+            overflow = flippedOverflow;
         }
     }
-    const uint32_t adjustX = XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_X |
-                             XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_X |
-                             XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_RESIZE_X;
-    const uint32_t adjustY = XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_Y |
-                             XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_Y |
-                             XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_RESIZE_Y;
-    if (parentWidth > 0 && (p->constraintAdjustment & adjustX)) {
-        x = std::clamp(x, std::min(0, parentWidth - width), std::max(0, parentWidth - width));
+    // Embedded popups cannot extend past the WaylandAppView viewport; always keep
+    // them inside [minBound, maxBound] if unconstrained placement overflows.
+    if (overflow > 0 && (allowSlide || !allowResize || size <= available)) {
+        if (size <= available) {
+            pos = std::clamp(pos, minBound, maxBound - size);
+        } else {
+            pos = minBound;
+        }
+        overflow = axisOverflow(pos, size, minBound, maxBound);
     }
-    if (parentHeight > 0 && (p->constraintAdjustment & adjustY)) {
-        y = std::clamp(y, std::min(0, parentHeight - height), std::max(0, parentHeight - height));
+    if (overflow > 0 && (allowResize || size > available)) {
+        const int clippedStart = std::max(pos, minBound);
+        const int clippedEnd = std::min(pos + size, maxBound);
+        if (clippedEnd > clippedStart) {
+            pos = clippedStart;
+            size = clippedEnd - clippedStart;
+        } else {
+            pos = minBound;
+            size = available;
+        }
     }
+    *outPos = pos;
+    *outSize = size;
+}
+
+static void sendPopupConfigure(Surface* surface, Positioner* positioner) {
+    if (!surface || !surface->xdgSurface || !surface->xdgPopup) return;
+    auto* view = surface->view;
+    const Positioner fallback{};
+    const Positioner* p = positioner ? positioner : &fallback;
+    int width = std::max(1, p->width);
+    int height = std::max(1, p->height);
+
+    const int viewWidth = std::max(1, static_cast<int>(std::lround(view->hostWidth / view->density)));
+    const int viewHeight = std::max(1, static_cast<int>(std::lround(view->hostHeight / view->density)));
+    int parentOriginX = 0;
+    int parentOriginY = 0;
+    if (surface->parent) {
+        auto [px, py] = absolutePosition(surface->parent);
+        if (surface->parent->windowGeometry.set) {
+            px += surface->parent->windowGeometry.x;
+            py += surface->parent->windowGeometry.y;
+        }
+        parentOriginX = px;
+        parentOriginY = py;
+    }
+    const int minX = -parentOriginX;
+    const int maxX = viewWidth - parentOriginX;
+    const int minY = -parentOriginY;
+    const int maxY = viewHeight - parentOriginY;
+
+    const uint32_t adj = p->constraintAdjustment;
+    const bool noExplicitConstraints = adj == XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_NONE;
+    int x = 0;
+    int y = 0;
+    constrainPopupAxis(
+        p->anchorX, p->anchorWidth, p->offsetX,
+        anchorXEdge(p->anchor), gravityXEdge(p->gravity),
+        minX, maxX,
+        noExplicitConstraints || (adj & XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_X) != 0,
+        noExplicitConstraints || (adj & XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_X) != 0,
+        (adj & XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_RESIZE_X) != 0,
+        &x, &width);
+    constrainPopupAxis(
+        p->anchorY, p->anchorHeight, p->offsetY,
+        anchorYEdge(p->anchor), gravityYEdge(p->gravity),
+        minY, maxY,
+        noExplicitConstraints || (adj & XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_Y) != 0,
+        noExplicitConstraints || (adj & XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_Y) != 0,
+        (adj & XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_RESIZE_Y) != 0,
+        &y, &height);
 
     surface->x = x;
     surface->y = y;
     raiseSurface(surface);
     xdg_popup_send_configure(surface->xdgPopup, x, y, width, height);
-    xdg_surface_send_configure(surface->xdgSurface, nextSerial(surface->view));
+    xdg_surface_send_configure(surface->xdgSurface, nextSerial(view));
 }
 
 static void sendKeyboardModifiers(AppView* view, wl_resource* keyboard) {
@@ -2592,15 +2671,15 @@ static void updateHostTextInputState(AppView* view) {
             break;
         }
     }
-    view->textInputWatchActive.store(active != nullptr, std::memory_order_release);
     SDL_Window* window = SDL_GetKeyboardFocus();
     view->textInputWindowId.store(window ? SDL_GetWindowID(window) : 0, std::memory_order_release);
-    if (!window) return;
-    if (!active) {
-        if (SDL_TextInputActive(window)) SDL_StopTextInput(window);
+    if (!window || !active) {
+        view->textInputWatchActive.store(false, std::memory_order_release);
+        if (window && SDL_TextInputActive(window)) SDL_StopTextInput(window);
         return;
     }
     if (!SDL_TextInputActive(window)) SDL_StartTextInput(window);
+    view->textInputWatchActive.store(SDL_TextInputActive(window), std::memory_order_release);
     if (active->cursorWidth > 0 || active->cursorHeight > 0) {
         auto [surfaceX, surfaceY] = absolutePosition(active->focus);
         SDL_Rect rect{
@@ -3402,6 +3481,30 @@ extern "C" void appview_scroll(appview_t* opaque, double dx, double dy, unsigned
     wl_display_flush_clients(view->display);
 }
 
+static bool hostTextInputDelivering(AppView* view) {
+    if (!view || !view->eventWatchInstalled) return false;
+    if (!view->textInputWatchActive.load(std::memory_order_acquire)) return false;
+    SDL_Window* window = SDL_GetKeyboardFocus();
+    if (!window || !SDL_TextInputActive(window)) return false;
+    const SDL_WindowID expected = view->textInputWindowId.load(std::memory_order_acquire);
+    return !expected || SDL_GetWindowID(window) == expected;
+}
+
+static bool isTextInputHandledKey(AppView* view, unsigned int evdevKey) {
+    if (!view || !view->xkbState) return false;
+    const bool ctrl = xkb_state_mod_name_is_active(
+        view->xkbState, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE) > 0;
+    const bool alt = xkb_state_mod_name_is_active(
+        view->xkbState, XKB_MOD_NAME_ALT, XKB_STATE_MODS_EFFECTIVE) > 0;
+    const bool logo = xkb_state_mod_name_is_active(
+        view->xkbState, XKB_MOD_NAME_LOGO, XKB_STATE_MODS_EFFECTIVE) > 0;
+    if (ctrl || alt || logo) return false;
+    const xkb_keysym_t sym = xkb_state_key_get_one_sym(view->xkbState, evdevKey + 8);
+    if (sym >= XKB_KEY_dead_grave && sym <= XKB_KEY_dead_greek) return true;
+    const uint32_t utf32 = xkb_state_key_get_utf32(view->xkbState, evdevKey + 8);
+    return utf32 >= 0x20u && utf32 != 0x7fu;
+}
+
 extern "C" void appview_key(appview_t* opaque, unsigned int evdevKey, int pressed,
                              unsigned int timeMs) {
     auto* view = static_cast<appview*>(opaque);
@@ -3410,6 +3513,27 @@ extern "C" void appview_key(appview_t* opaque, unsigned int evdevKey, int presse
     if (!target || !target->resource) return;
     wl_client* client = wl_resource_get_client(target->resource);
     if (view->keyboardFocus != target) updateKeyboardFocus(view, target);
+
+    if (!pressed) {
+        auto it = std::find(view->suppressedTextKeys.begin(), view->suppressedTextKeys.end(), evdevKey);
+        if (it != view->suppressedTextKeys.end()) {
+            view->suppressedTextKeys.erase(it);
+            if (view->xkbState) xkb_state_update_key(view->xkbState, evdevKey + 8, XKB_KEY_UP);
+            return;
+        }
+    } else if (hostTextInputDelivering(view) && isTextInputHandledKey(view, evdevKey)) {
+        if (std::find(view->suppressedTextKeys.begin(), view->suppressedTextKeys.end(), evdevKey) ==
+            view->suppressedTextKeys.end()) {
+            view->suppressedTextKeys.push_back(evdevKey);
+        }
+        if (view->xkbState) xkb_state_update_key(view->xkbState, evdevKey + 8, XKB_KEY_DOWN);
+        return;
+    }
+
+    // Flush any queued SDL text-input commits before delivering non-text keys
+    // (e.g. Enter/Backspace) so typed characters always arrive in order.
+    processPendingTextEvents(view);
+
     if (view->xkbState) {
         xkb_state_update_key(view->xkbState, evdevKey + 8,
                              pressed ? XKB_KEY_DOWN : XKB_KEY_UP);
@@ -3429,6 +3553,7 @@ extern "C" void appview_set_focused(appview_t* opaque, int focused) {
     const bool nextFocused = focused != 0;
     const bool changed = view->hostFocused != nextFocused;
     view->hostFocused = nextFocused;
+    if (!nextFocused) view->suppressedTextKeys.clear();
     updateKeyboardFocus(view, view->hostFocused ? rootSurface(view) : nullptr);
     if (changed) {
         for (auto& surface : view->surfaces) {

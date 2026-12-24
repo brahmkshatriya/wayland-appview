@@ -17,7 +17,7 @@ plugins {
 val nativeVersion = "1.13.0-alpha09"
 val libraryVersion =
     providers.gradleProperty("VERSION_NAME")
-        .orElse("0.1.1-SNAPSHOT")
+        .orElse("0.1.2-SNAPSHOT")
         .get()
 
 group = providers.gradleProperty("GROUP").orElse("dev.brahmkshatriya.wayland").get()
