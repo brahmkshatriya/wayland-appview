@@ -229,6 +229,8 @@ extern "C" void appview_terminate(appview_t* opaque) {
         wl_display_destroy_clients(view->display);
         wl_event_loop_dispatch(view->loop, 0);
     }
+    view->textInputWatchActive.store(false, std::memory_order_release);
+    stopOwnedHostTextInput(view);
     view->surfaces.erase(
         std::remove_if(view->surfaces.begin(), view->surfaces.end(),
                        [](const auto& surface) { return !surface->resource; }),

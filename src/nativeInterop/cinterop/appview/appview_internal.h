@@ -304,6 +304,7 @@ struct AppView {
     uint32_t lastClipboardPollMs = 0;
     std::atomic<bool> textInputWatchActive{false};
     std::atomic<SDL_WindowID> textInputWindowId{0};
+    SDL_WindowID startedHostTextInputWindowId = 0;
     std::mutex textEventMutex;
     std::vector<PendingTextEvent> pendingTextEvents;
     std::vector<unsigned int> suppressedTextKeys;
@@ -423,6 +424,7 @@ void bindDataDeviceManager(wl_client* client, void* data, uint32_t version, uint
 void sendClipboardSelectionToClient(AppView* view, wl_client* client);
 void pollHostClipboard(AppView* view);
 bool textInputIsActive(const TextInput* input);
+void stopOwnedHostTextInput(AppView* view);
 void updateHostTextInputState(AppView* view);
 void updateTextInputFocus(AppView* view, Surface* oldSurface, Surface* newSurface);
 void bindTextInputManager(wl_client* client, void* data, uint32_t version, uint32_t id);

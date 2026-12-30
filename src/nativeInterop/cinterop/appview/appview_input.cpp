@@ -460,6 +460,15 @@ bool textInputIsActive(const TextInput* input) {
            input->view->keyboardFocus == input->focus;
 }
 
+void stopOwnedHostTextInput(AppView* view) {
+    if (!view || view->startedHostTextInputWindowId == 0) return;
+    SDL_Window* ownedWindow = SDL_GetWindowFromID(view->startedHostTextInputWindowId);
+    view->startedHostTextInputWindowId = 0;
+    if (ownedWindow && SDL_TextInputActive(ownedWindow)) {
+        SDL_StopTextInput(ownedWindow);
+    }
+}
+
 void updateHostTextInputState(AppView* view) {
     if (!view) return;
     TextInput* active = nullptr;
@@ -470,13 +479,24 @@ void updateHostTextInputState(AppView* view) {
         }
     }
     SDL_Window* window = SDL_GetKeyboardFocus();
-    view->textInputWindowId.store(window ? SDL_GetWindowID(window) : 0, std::memory_order_release);
+    const SDL_WindowID windowId = window ? SDL_GetWindowID(window) : 0;
+    view->textInputWindowId.store(windowId, std::memory_order_release);
     if (!window || !active) {
         view->textInputWatchActive.store(false, std::memory_order_release);
-        if (window && SDL_TextInputActive(window)) SDL_StopTextInput(window);
+        // Only stop SDL text input if AppView enabled it itself; host frameworks
+        // like Compose keep SDL text input active for the lifetime of the window.
+        stopOwnedHostTextInput(view);
         return;
     }
-    if (!SDL_TextInputActive(window)) SDL_StartTextInput(window);
+    if (view->startedHostTextInputWindowId != 0 &&
+        view->startedHostTextInputWindowId != windowId) {
+        stopOwnedHostTextInput(view);
+    }
+    if (!SDL_TextInputActive(window)) {
+        if (SDL_StartTextInput(window) && SDL_TextInputActive(window)) {
+            view->startedHostTextInputWindowId = windowId;
+        }
+    }
     view->textInputWatchActive.store(SDL_TextInputActive(window), std::memory_order_release);
     if (active->cursorWidth > 0 || active->cursorHeight > 0) {
         auto [surfaceX, surfaceY] = absolutePosition(active->focus);
